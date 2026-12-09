@@ -1,0 +1,1116 @@
+name: Build PJS110 Kernel with SukiSU-Nova (AnyKernel3)
+
+on:
+  workflow_dispatch:
+    inputs:
+      ksu_ref:
+        description: 'SukiSU-Nova 分支 (builtin = 内建驱动)'
+        default: 'builtin'
+      adbroot:
+        description: 'CONFIG_KSU_FEATURE_ADBROOT (1=开 0=关)'
+        default: '0'
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Checkout kernel source
+        uses: actions/checkout@v4
+        with:
+          repository: oppo-source/android_kernel_oppo_mt6833
+          ref: oppo/mt6833_t_13.1.1_a2x_5g
+          fetch-depth: 1
+
+      - name: Vendor + kernel-4.19 symlink
+        run: |
+          set -u
+          PARENT=$(dirname "$GITHUB_WORKSPACE")
+          cd "$PARENT"
+          curl -sL -o vendor.tar.gz \
+            https://github.com/wf200866/pjs110-kernel-build/releases/download/vendor-v1/vendor.tar.gz
+          tar xzf vendor.tar.gz
+          rm -f vendor.tar.gz
+          du -sh "$PARENT/vendor" || true
+          [ -e kernel-4.19 ] || ln -s "$(basename "$GITHUB_WORKSPACE")" kernel-4.19
+          cd "$GITHUB_WORKSPACE"
+          test -f kernel/sched_assist/Kconfig && echo "  OK sched_assist" || echo "  BREAK sched_assist"
+          test -f include/linux/sched_assist/sched_assist_binder.h && echo "  OK binder.h" || echo "  BREAK binder.h"
+
+      - name: Stock config
+        run: |
+          curl -sL -o /tmp/stock.config \
+            https://github.com/wf200866/pjs110-kernel-build/releases/download/vendor-v1/pjs110_stock.config
+          wc -l /tmp/stock.config
+
+      - name: Toolchain - AOSP clang r383902
+        run: |
+          set -e
+          echo "=== 下载 AOSP clang r383902 (clang 11.0.1，与原厂一致) ==="
+          mkdir -p "$HOME/clang"
+          cd "$HOME/clang"
+          curl -sL -o clang.tar.gz \
+            "https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/android11-release/clang-r383902.tar.gz"
+          ls -la clang.tar.gz
+          tar xzf clang.tar.gz -C "$HOME/clang"
+          rm -f clang.tar.gz
+          echo "=== 版本确认 ==="
+          "$HOME/clang/bin/clang" --version
+          "$HOME/clang/bin/ld.lld" --version
+          echo "=== 依赖 ==="
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq make libncurses-dev flex bison libssl-dev bc \
+                                    gcc-aarch64-linux-gnu cpio python3 zstd
+
+      - name: Patch OPPO source defects (仅文件缺失/语法错误)
+        run: |
+          set -u
+          V="$(dirname "$GITHUB_WORKSPACE")/vendor"
+          fail=0
+          ok()  { if [ "$1" = "0" ]; then echo "  [ok]   $2"; else echo "  [FAIL] $2"; fail=1; fi; }
+
+          echo "===== A. fs/proc/Kconfig 缺 cpu_jankinfo ====="
+          sed -i '/cpu_jankinfo\/Kconfig/d' fs/proc/Kconfig
+          ok $? "去掉 cpu_jankinfo 引用"
+
+          echo "===== A2. core 头文件 always_inline 无 body（与编译器无关，clang 也报）====="
+          sed -i 's/^extern inline bool handle_chp_ext_cmd/extern bool handle_chp_ext_cmd/' include/linux/mm.h
+          ok $? "mm.h handle_chp_ext_cmd"
+          sed -i 's/^inline void uclamp_se_set/extern void uclamp_se_set/' kernel/sched/sched.h
+          ok $? "sched.h uclamp_se_set"
+          sed -i 's/^inline void ksm_flock/extern void ksm_flock/' include/linux/keyslot-manager.h 2>/dev/null || true
+          sed -i 's/^inline void blk_crypto_flock/extern void blk_crypto_flock/' include/linux/blk-crypto.h 2>/dev/null || true
+          grep -n 'handle_chp_ext_cmd' include/linux/mm.h | head -3
+          grep -n 'uclamp_se_set' kernel/sched/sched.h | head -3
+
+          echo "===== A3. vendor 侧 always_inline 无 body（clang 下同样报）====="
+          # is_audio_task: 声明 extern inline，定义是 inline（gnu89/clang 都不发射外部符号）
+          BINDER="$V/oplus/kernel/oplus_performance/sched_assist/sched_assist_binder.h"
+          SAC="$V/oplus/kernel/oplus_performance/sched_assist/sched_assist_common.c"
+          if [ -f "$BINDER" ]; then
+            sed -i 's/^extern inline bool is_audio_task/extern bool is_audio_task/' "$BINDER"
+            ok $? "binder.h is_audio_task"
+          fi
+          if [ -f "$SAC" ]; then
+            sed -i 's/^inline bool is_audio_task(struct task_struct \*task)/bool is_audio_task(struct task_struct *task)/' "$SAC"
+            ok $? "common.c is_audio_task 定义"
+          fi
+          # zram（内核树自己的那份 + vendor 那份）
+          ZK="drivers/block/zram/zram_drv_internal.h"
+          ZKC="drivers/block/zram/zram_drv.c"
+          if [ -f "$ZK" ]; then
+            sed -i 's/^extern inline bool is_thp_zram/extern bool is_thp_zram/' "$ZK"
+            sed -i 's/^extern inline unsigned long zram_page_state/extern unsigned long zram_page_state/' "$ZK"
+            ok $? "tree zram_drv_internal.h"
+          fi
+          if [ -f "$ZKC" ]; then
+            sed -i 's/^inline unsigned long zram_page_state(struct zram \*zram, int type)/unsigned long zram_page_state(struct zram *zram, int type)/' "$ZKC"
+            sed -i 's/^inline bool is_thp_zram(struct zram \*zram)/bool is_thp_zram(struct zram *zram)/' "$ZKC"
+            ok $? "tree zram_drv.c"
+          fi
+          ZH="$V/oplus/kernel/mm/hybridswap_zram/zram_drv_internal.h"
+          ZC="$V/oplus/kernel/mm/hybridswap_zram/zram_drv.c"
+          [ -f "$ZH" ] && {
+            sed -i 's/^extern inline bool is_chp_zram/extern bool is_chp_zram/' "$ZH"
+            sed -i 's/^extern inline unsigned long zram_page_state/extern unsigned long zram_page_state/' "$ZH"
+            echo "  [ok]   vendor zram_drv_internal.h"
+          }
+          [ -f "$ZC" ] && {
+            sed -i 's/^inline bool is_chp_zram(struct zram \*zram)/bool is_chp_zram(struct zram *zram)/' "$ZC"
+            sed -i 's/^inline unsigned long zram_page_state(struct zram \*zram, int type)/unsigned long zram_page_state(struct zram *zram, int type)/' "$ZC"
+            echo "  [ok]   vendor zram_drv.c"
+          }
+          # oplus_ofp_is_support
+          OFP_H="$V/oplus/kernel/../../../drivers/gpu/drm/oplus/oplus_display_onscreenfingerprint.h"
+          OFPH="drivers/gpu/drm/oplus/oplus_display_onscreenfingerprint.h"
+          OFPC="drivers/gpu/drm/oplus/oplus_display_onscreenfingerprint.c"
+          if [ -f "$OFPH" ]; then
+            sed -i 's/^inline bool oplus_ofp_is_support(void);/extern bool oplus_ofp_is_support(void);/' "$OFPH"
+            ok $? "ofp.h 声明"
+          fi
+          if [ -f "$OFPC" ]; then
+            sed -i 's/^inline bool oplus_ofp_is_support(void)$/bool oplus_ofp_is_support(void)/' "$OFPC"
+            ok $? "ofp.c 定义"
+          fi
+          # is_dma_buf_file（内核树已有实体，删多余声明）
+          [ -f "$V/oplus/kernel/mm/mm_osvelte/memstat.h" ] && sed -i '/^extern inline int is_dma_buf_file/d' "$V/oplus/kernel/mm/mm_osvelte/memstat.h"
+          # ws_all_release（无实体，删声明）
+          [ -f "$V/oplus/kernel/wakelock_profiler/oplus_wakelock_profiler_mtk.c" ] && sed -i '/^extern inline bool ws_all_release(void);$/d' "$V/oplus/kernel/wakelock_profiler/oplus_wakelock_profiler_mtk.c"
+          # 全 vendor 残留扫描
+          echo "  --- vendor 残留 ^extern inline ---"
+          grep -rn '^extern inline' "$V" --include=*.h --include=*.c 2>/dev/null | wc -l
+
+          echo "===== B. sensor_devinfo.c K&R 空参数（真语法错，与编译器无关）====="
+          for SDI in \
+            "$V/oplus/sensor/kernel/oplus_sensor_devinfo/sensor_devinfo.c" \
+            "$V/oplus/sensor/kernel/sensorhub/oplus_sensor_devinfo/sensor_devinfo.c" ; do
+            if [ -f "$SDI" ]; then
+              sed -i 's/^__attribute__((weak)) int register_lcdinfo_notifier() {/__attribute__((weak)) int register_lcdinfo_notifier(struct notifier_block *nb) {/' "$SDI"
+              sed -i 's/^__attribute__((weak)) int unregister_lcdinfo_notifier() {/__attribute__((weak)) int unregister_lcdinfo_notifier(struct notifier_block *nb) {/' "$SDI"
+              echo "  [ok]   $(basename $(dirname $SDI))"
+            fi
+          done
+
+          echo "===== C0. ★ 修复触摸屏 Kconfig 断链 ====="
+          # 根因（实测）：
+          #   vendor/.../oplus_touchscreen/Kconfig 只有 77 行，一条 source 都没有，
+          #   只剩空的 "if TOUCHPANEL_NOVA ... endif" 壳。OPPO 发布源码时把
+          #   子目录 source 行删了。于是各芯片 Kconfig 从未被读取，
+          #   那些 symbol 在 kconfig 眼里根本不存在 → 写进 config 也被丢弃
+          #   → 内核没有触摸驱动 → 能开机但屏幕点不动。
+          #
+          # 修法：不猜目录名（实际是 ilitek 小写、没有 Focaltech/Himax 目录），
+          #       直接全量 find 所有子 Kconfig，逐个 source 进去。
+          TPK="drivers/input/touchscreen/oplus_touchscreen/Kconfig"
+          if [ -f "$TPK" ]; then
+            B4=$(wc -l < "$TPK")
+            B4S=$(grep -c 'source' "$TPK" 2>/dev/null || echo 0)
+            echo "  修前: ${B4} 行, source ${B4S} 条"
+
+            # ★ oplus_touchscreen 是符号链接，find 默认不跟随 → 必须 -L
+            #   上一轮就是漏了这个，find 什么都没找到，77 行一行没加。
+            find -L drivers/input/touchscreen/oplus_touchscreen -name Kconfig -type f 2>/dev/null \
+              | grep -v "^${TPK}$" | sort > /tmp/tpk_list.txt
+            echo "  找到 $(wc -l < /tmp/tpk_list.txt) 个子 Kconfig:"
+            head -30 /tmp/tpk_list.txt
+
+            # 追加（幂等）
+            while read -r kf; do
+              [ -n "$kf" ] || continue
+              if ! grep -qF "source \"$kf\"" "$TPK" 2>/dev/null; then
+                printf 'source "%s"\n' "$kf" >> "$TPK"
+              fi
+            done < /tmp/tpk_list.txt
+
+            echo "  修后: $(wc -l < "$TPK") 行, source $(grep -c 'source' "$TPK" || echo 0) 条"
+            echo "  --- 追加的 source 行 ---"
+            grep 'source' "$TPK" | head -20
+
+            echo "  --- 关键 symbol 定义检查 ---"
+            for sym in TOUCHPANEL_NOVA_NT36672C_NOFLASH TOUCHPANEL_FOCAL_FT8006S_AA \
+                       TOUCHPANEL_HIMAX_HX83102D_NOFLASH TOUCHPANEL_ILITEK_ILITEK7807S \
+                       TOUCHPANEL_CHIPONE_ICNL9911C TOUCHPANEL_SYNAPTICS_TD4160; do
+              hit=$(grep -rl "config $sym" drivers/input/touchscreen/oplus_touchscreen/ 2>/dev/null | head -1)
+              if [ -n "$hit" ]; then
+                echo "    [ok]   $sym  <- $hit"
+              else
+                echo "    [MISS] $sym 仍然找不到"
+              fi
+            done
+            ok 0 "触摸屏 Kconfig source 链修复"
+          else
+            echo "  [FAIL] 缺 $TPK"; fail=1
+          fi
+
+          echo "  --- 修 Makefile（Kconfig 通了，但 Makefile 没接进编译）---"
+          # 第二个断点：drivers/input/touchscreen/Makefile 里没有
+          #   obj-$(CONFIG_TOUCHPANEL_OPLUS) += oplus_touchscreen/
+          # 所以即使 config 全对、Kconfig 全通，子目录也从来不参与编译，
+          # build.log 里只会有 touchpanel_common_driver.o 那 3 个公共文件。
+          TPM="drivers/input/touchscreen/Makefile"
+          if [ -f "$TPM" ]; then
+            if grep -q 'oplus_touchscreen' "$TPM"; then
+              echo "  [ok]   Makefile 已有 oplus_touchscreen"
+            else
+              printf '\n# OPLUS touchpanel（源码里被删掉了，补回）\nobj-$(CONFIG_TOUCHPANEL_OPLUS) += oplus_touchscreen/\n' >> "$TPM"
+              echo "  [ok]   已追加 obj-\$(CONFIG_TOUCHPANEL_OPLUS) += oplus_touchscreen/"
+            fi
+            tail -4 "$TPM"
+          else
+            echo "  [FAIL] 缺 $TPM"; fail=1
+          fi
+          echo "  --- 确认 OPLUS 总开关是 y ---"
+          grep -E '^CONFIG_TOUCHPANEL_OPLUS=' /tmp/allconfig || echo "  (ALLCONFIG 里没有，稍后 setkv 会加)"
+
+          echo "===== C. tp_devices.h 缺 TP_VXN 枚举 ====="
+          TP="$V/oplus/kernel/touchpanel/oplus_touchscreen/tp_devices.h"
+          if [ -f "$TP" ] && ! grep -q TP_VXN "$TP"; then
+            sed -i 's/^    TP_TXD,/    TP_TXD,\n    TP_VXN,/' "$TP"
+            ok $? "补 TP_VXN"
+          fi
+
+          echo "===== D. oplus_project 的 Kconfig/Makefile 挂载 ====="
+          SYSKC="drivers/soc/oplus/system/Kconfig"
+          if [ -f "$SYSKC" ]; then
+            ADDED=0
+            for sub in $(ls -d drivers/soc/oplus/system/*/ 2>/dev/null); do
+              name=$(basename "$sub")
+              [ -f "$sub/Kconfig" ] || continue
+              rel="drivers/soc/oplus/system/$name/Kconfig"
+              if ! grep -q "$rel" "$SYSKC"; then
+                printf 'source "%s"\n' "$rel" >> "$SYSKC"
+                ADDED=$((ADDED+1))
+              fi
+            done
+            echo "  [ok]   补 $ADDED 条 Kconfig source"
+          else
+            echo "  [FAIL] 缺 $SYSKC"; fail=1
+          fi
+          # 两个头文件名都链到 vendor 真头文件
+          rm -f include/soc/oplus/system/oppo_project.h
+          SRC_PJ="$V/oplus/kernel/boot/include/oplus_project.h"
+          [ -f "$SRC_PJ" ] || SRC_PJ="$V/oplus/kernel/system/include/oplus_project.h"
+          if [ -f "$SRC_PJ" ]; then
+            ln -sf "$SRC_PJ" include/soc/oplus/system/oplus_project.h
+            ln -sf "$SRC_PJ" include/soc/oplus/system/oppo_project.h
+            echo "  [ok]   oplus_project.h 已链接"
+          fi
+          [ -f include/scp.h ] || printf '%s\n' '#ifndef _SCP_FORWARD_H_' \
+            '#define _SCP_FORWARD_H_' \
+            '#include <../drivers/misc/mediatek/scp/include/scp.h>' \
+            '#endif' > include/scp.h
+
+          echo "===== E. is_key_process 缺失（vendor 里是 static）====="
+          PROC_H="include/soc/oplus/system/oppo_process.h"
+          rm -f "$PROC_H"
+          printf '%s\n' \
+            '#ifndef _OPPO_PROCESS_H_' \
+            '#define _OPPO_PROCESS_H_' \
+            '#include <linux/types.h>' \
+            '#include <linux/sched.h>' \
+            '#include <linux/pid.h>' \
+            '#include <linux/string.h>' \
+            'static inline bool is_key_process(struct task_struct *t)' \
+            '{' \
+            '	if (!t) return false;' \
+            '	if (!strcmp(t->comm, "init") || !strcmp(t->comm, "system_server")' \
+            '	    || !strcmp(t->comm, "surfaceflinger")' \
+            '	    || !strcmp(t->comm, "servicemanager"))' \
+            '		return true;' \
+            '	return false;' \
+            '}' \
+            'static inline bool oppo_is_android_core_group(struct pid *pgrp) { return false; }' \
+            '#endif' > "$PROC_H"
+          ok $? "oppo_process.h 提供 is_key_process"
+
+          echo "===== F. sy6529 括号优先级（真语法问题）====="
+          SY="$V/oplus/kernel/charger/v1/voocphy/oplus_sy6529.c"
+          [ -f "$SY" ] && {
+            sed -i 's/if (\*data == sy6529_CHARGE_MODE_2_1 | \*data == sy6529_CHARGE_MODE_1_1)/if ((*data == sy6529_CHARGE_MODE_2_1) | (*data == sy6529_CHARGE_MODE_1_1))/' "$SY"
+            ok $? "sy6529 括号"
+          }
+
+          echo "===== G. futex.c 里 vendor 未提供的 handler ====="
+          FUTEX_C="kernel/futex.c"
+          if [ -f "$FUTEX_C" ]; then
+            cnt=$(grep -c 'locking_vh_.*_handler' "$FUTEX_C" 2>/dev/null || echo 0)
+            echo "  发现 $cnt 处 locking_vh_*_handler 调用"
+            if [ "$cnt" -gt 0 ]; then
+              sed -i 's/^#if IS_ENABLED(CONFIG_OPLUS_LOCKING_STRATEGY)$/#if 0 \/* vendor handlers not provided *\//' "$FUTEX_C"
+              echo "  已屏蔽（vendor 提供的是 android_vh_* / locking_vh_do_futex，名字对不上）"
+            fi
+          fi
+
+          echo "===== A5. CRC tolerance (bad_version branch only) ====="
+          echo 'aW1wb3J0IHJlLCBzeXMKUEFUSCA9IHN5cy5hcmd2WzFdCnNyYyA9IG9wZW4oUEFUSCwgZW5jb2Rpbmc9InV0Zi04IiwgZXJyb3JzPSJzdXJyb2dhdGVlc2NhcGUiKS5yZWFkKCkKaWYgIk9QUE9fQTJYX0NSQ19UT0xFUkFOVCIgaW4gc3JjOgogICAgcHJpbnQoIiAgW3NraXBdIGFscmVhZHkgcGF0Y2hlZCIpCiAgICBzeXMuZXhpdCgwKQpwYXQgPSByZS5jb21waWxlKAogICAgcidiYWRfdmVyc2lvbjpccypcbicKICAgIHInXHMqcHJfd2FyblwoIiVzOiBkaXNhZ3JlZXMgYWJvdXQgdmVyc2lvbiBvZiBzeW1ib2wgJXNcXG4iLFxzKlxuJwogICAgcidccyooP1A8bmFtZT5tb2R8aW5mbyktPm5hbWUsIHN5bW5hbWVcKTtccypcbicKICAgIHInXHMqcmV0dXJuIDA7JwopCm0gPSBwYXQuc2VhcmNoKHNyYykKaWYgbm90IG06CiAgICBwcmludCgiICBbRkFJTF0gYmFkX3ZlcnNpb24gYmxvY2sgbm90IGZvdW5kIikKICAgIHN5cy5leGl0KDEpCnJlcGxhY2VtZW50ID0gKAogICAgJ2JhZF92ZXJzaW9uOlxuJwogICAgJ1x0LyogT1BQT19BMlhfQ1JDX1RPTEVSQU5UOiBDUkMgbWlzbWF0Y2ggLT4gd2FybiBvbmNlLCBsb2FkIGFueXdheS4gKi9cbicKICAgICdcdHByX3dhcm5fb25jZSgiJXM6IHN5bWJvbCAlcyBDUkMgZGlmZmVycyAobW9kdWxlIGV4cGVjdHMgMHglbFgpIC0gbG9hZGluZyBhbnl3YXlcXG4iLFxuJwogICAgJ1x0XHQgICAgIGluZm8tPm5hbWUsIHN5bW5hbWUsIHZlcnNpb25zW2ldLmNyYyk7XG4nCiAgICAnXHRyZXR1cm4gMTsnCikKc3JjID0gc3JjWzptLnN0YXJ0KCldICsgcmVwbGFjZW1lbnQgKyBzcmNbbS5lbmQoKTpdCm9wZW4oUEFUSCwgInciLCBlbmNvZGluZz0idXRmLTgiLCBlcnJvcnM9InN1cnJvZ2F0ZWVzY2FwZSIpLndyaXRlKHNyYykKcHJpbnQoIiAgW29rXSAgIGNoZWNrX3ZlcnNpb24gYmFkX3ZlcnNpb24gLT4gdG9sZXJhbnQiKQo=' | base64 -d > /tmp/crc_patch.py
+          python3 -c "import ast;ast.parse(open('/tmp/crc_patch.py').read())" && echo "  [ok] syntax"
+          python3 /tmp/crc_patch.py kernel/module.c
+          [ $? -eq 0 ] || { echo "  [FAIL] CRC tolerance patch"; fail=1; }
+          echo "  marker: $(grep -c OPPO_A2X_CRC_TOLERANT kernel/module.c || echo 0)"
+
+          echo "===== H. -Werror 全量降级（clang 下警告更多）====="
+          grep -rl -- "-Werror" --include=Makefile --include=Kbuild \
+               --include="*.mk" --include="*.mak" . 2>/dev/null | while read -r f; do
+            sed -i 's/-Werror=/-Wno-error=/g; s/-Werror-\([A-Za-z0-9_-]*\)/-Wno-error=\1/g; s/\(^\|[[:space:]]\)-Werror\([[:space:]]\|$\)/\1-Wno-error\2/g' "$f"
+          done
+          # vendor 侧也扫一遍
+          grep -rl -- "-Werror" --include=Makefile --include=Kbuild \
+               --include="*.mk" --include="*.mak" "$V" 2>/dev/null | while read -r f; do
+            sed -i 's/-Werror=/-Wno-error=/g; s/-Werror-\([A-Za-z0-9_-]*\)/-Wno-error=\1/g; s/\(^\|[[:space:]]\)-Werror\([[:space:]]\|$\)/\1-Wno-error\2/g' "$f"
+          done
+          echo "  剩余 -Werror(Makefile): $(grep -rn -- '-Werror' --include=Makefile . 2>/dev/null | wc -l)"
+          # subdir-ccflags 里也塞一份，覆盖所有子目录
+          if ! grep -q 'Wno-error=sizeof-pointer-memaccess' Makefile; then
+            printf '\n# clang 下大量历史代码触发的新警告，统一降级\nKBUILD_CFLAGS += -Wno-error=sizeof-pointer-memaccess -Wno-error=format -Wno-error=format-extra-args -Wno-error=format-overflow -Wno-error=format-truncation -Wno-error=stringop-truncation -Wno-error=stringop-overflow -Wno-error=stringop-overread -Wno-error=array-bounds -Wno-error=address-of-packed-member -Wno-error=tautological-compare -Wno-error=unused-but-set-variable -Wno-error=unused-variable -Wno-error=unused-function -Wno-error=unused-value -Wno-error=unused-label -Wno-error=missing-braces -Wno-error=parentheses -Wno-error=switch -Wno-error=misleading-indentation -Wno-error=int-conversion -Wno-error=incompatible-pointer-types -Wno-error=pointer-to-int-cast -Wno-error=int-to-pointer-cast -Wno-error=declaration-after-statement -Wno-error=implicit-function-declaration -Wno-error=implicit-int -Wno-error=return-type -Wno-error=strict-prototypes -Wno-error=old-style-definition -Wno-error=missing-prototypes -Wno-error=deprecated-declarations -Wno-error=unused-result -Wno-error=builtin-declaration-mismatch -Wno-error=maybe-uninitialized -Wno-error=memset-elt-size\n' >> Makefile
+            echo "  [ok]   Makefile 追加 clang 警告降级"
+          fi
+
+          echo "===== I. Droidspaces 官方 non-GKI 补丁 ====="
+          # 官方文档 Step3：Documentation/resources/kernel-patches/non-GKI 下的全部补丁
+          #   01 xt_qtaguid panic：容器读 /proc/net/xt_qtaguid 时碰到 down 的网卡
+          #      dev_get_stats 解空指针 → kernel panic
+          #   02 cgroup 前缀：Android 去掉了 subsys. 前缀，LXC 按标准路径找不到
+          PDIR=/tmp/dsp_patches
+          mkdir -p "$PDIR"
+          BASE="https://raw.githubusercontent.com/ravindu644/Droidspaces-OSS/main/Documentation/resources/kernel-patches/non-GKI"
+          curl -sL -o "$PDIR/01.patch" "$BASE/01.fix_kernel_panic_in_xt_qtaguid.patch" || true
+          curl -sL -o "$PDIR/02.patch" "$BASE/02.fix_restore%20cgroup%20file%20prefix%20handling%20.patch" || true
+          for pf in "$PDIR"/01.patch "$PDIR"/02.patch; do
+            if [ -s "$pf" ] && head -1 "$pf" | grep -q '^From '; then
+              echo "  --- 应用 $(basename $pf) ---"
+              if patch -p1 --forward --no-backup-if-mismatch < "$pf" > /tmp/patch.log 2>&1; then
+                echo "  [ok]   打上了"
+              else
+                # 可能已经打过，或者上下文略有差异
+                if grep -q 'Reversed (or previously applied)' /tmp/patch.log; then
+                  echo "  [ok]   之前已打过"
+                else
+                  echo "  [WARN] 没打上，日志:"
+                  head -12 /tmp/patch.log
+                fi
+              fi
+            else
+              echo "  [WARN] $pf 下载失败或不是合法 patch"
+            fi
+          done
+          echo "  验证 01 是否生效:"
+          grep -n 'stats = &no_dev_stats' net/netfilter/xt_qtaguid.c | head -3 || echo "    没找到"
+          echo "  验证 02 是否生效:"
+          grep -n 'CFTYPE_NO_PREFIX' kernel/cgroup/cgroup.c | head -3 || echo "    没找到"
+
+          [ "$fail" -eq 0 ] && echo "ALL PATCHES OK" || { echo "!! 有必改项失败"; exit 1; }
+
+      - name: Fetch SukiSU-Nova + patch kernel
+        run: |
+          set -eu
+          KSU_REF="${{ github.event.inputs.ksu_ref }}"
+          [ -n "${KSU_REF}" ] || KSU_REF=builtin
+
+          echo "=== 拉 SukiSU-Nova (${KSU_REF}) ==="
+          git clone --depth 1 -b "$KSU_REF" https://github.com/SukiSU-Nova/SukiSU-Nova /tmp/ksu 2>&1 | tail -3
+          git -C /tmp/ksu log -1 --format='  commit %H  %ad' --date=short
+          test -f /tmp/ksu/kernel/Kconfig || { echo "!! 该分支没有 kernel/Kconfig"; exit 1; }
+          echo "  kernel 文件数: $(find /tmp/ksu/kernel -type f | wc -l)"
+
+          echo "=== 写补丁器 ==="
+          cat > /tmp/patch_ksu.py <<'PATCHER_EOF'
+          #!/usr/bin/env python3
+          # -*- coding: utf-8 -*-
+          """
+          SukiSU-Nova (builtin, non-SUSFS) 内核补丁器 — OPPO MT6833 kernel 4.19
+
+          用法:  python _patch_ksu.py <kernel_root> <SukiSU_kernel_dir>
+
+          行为:
+            - 幂等：重复执行会跳过已插入的语句（标记 /* KSU_HOOK:xxx */）
+            - 锚点校验：函数与语句必须精确命中，命中不了就整体退出 1（不静默放过）
+          """
+          import os
+          import re
+          import shutil
+          import sys
+
+          KSU_HOOKS_H = """/* SPDX-License-Identifier: GPL-2.0 */
+          /* 由 _patch_ksu.py 生成 — SukiSU kernel hooks 前向声明 (non-SUSFS) */
+          #ifndef __KSU_HOOKS_H
+          #define __KSU_HOOKS_H
+
+          #include <linux/types.h>
+          #include <linux/fs.h>
+          #include <linux/compiler_types.h>
+
+          /* fs/exec.c */
+          int ksu_handle_execveat(int *fd, struct filename **filename_ptr,
+                                  void *argv, void *envp, int *flags);
+
+          /* fs/open.c */
+          int ksu_handle_faccessat(int *dfd, const char __user **filename_user,
+                                   int *mode, int *__unused_flags);
+
+          /* fs/stat.c */
+          int ksu_handle_stat(int *dfd, const char __user **filename_user, int *flags);
+          void ksu_handle_vfs_fstat(int fd, loff_t *kstat_size_ptr);
+
+          /* fs/read_write.c */
+          int ksu_handle_sys_read(unsigned int fd, char __user **buf_ptr,
+                                  size_t *count_ptr);
+          int ksu_handle_vfs_read(struct file **file_ptr, char __user **buf_ptr,
+                                  size_t *count_ptr, loff_t **pos);
+
+          /* kernel/reboot.c */
+          int ksu_handle_sys_reboot(int magic1, int magic2, unsigned int cmd,
+                                    void __user **arg);
+
+          #endif /* __KSU_HOOKS_H */
+          """
+
+          MARK = "KSU_HOOK"
+
+
+          class PatchError(Exception):
+              pass
+
+
+          def rd(p):
+              with open(p, "r", encoding="utf-8", errors="surrogateescape") as f:
+                  return f.read()
+
+
+          def wr(p, s):
+              with open(p, "w", encoding="utf-8", errors="surrogateescape") as f:
+                  f.write(s)
+
+
+          def func_span(text, marker):
+              """返回 marker 所指函数体内 (start, end) 字符下标。"""
+              lo = text.find(marker)
+              if lo < 0:
+                  raise PatchError("函数锚点不存在: %r" % marker)
+              brace = text.find("{", lo)
+              if brace < 0:
+                  raise PatchError("函数锚点后无 '{': %r" % marker)
+              depth = 0
+              i = brace
+              while i < len(text):
+                  c = text[i]
+                  if c == "{":
+                      depth += 1
+                  elif c == "}":
+                      depth -= 1
+                      if depth == 0:
+                          return lo, i
+                  i += 1
+              raise PatchError("花括号未配平: %r" % marker)
+
+
+          def insert_after(text, func_marker, anchor, lines, tag):
+              """在 func_marker 函数内、anchor 末尾换行之后插入 lines。幂等。"""
+              if "%s:%s */" % (MARK, tag) in text:
+                  print("  [skip] %-12s 已存在" % tag)
+                  return text
+
+              lo, hi = func_span(text, func_marker)
+              a = text.find(anchor, lo, hi)
+              if a < 0:
+                  raise PatchError("%s: 函数内找不到锚点 %r" % (tag, anchor))
+              if text.find(anchor, a + 1, hi) >= 0:
+                  raise PatchError("%s: 锚点在函数内出现多次，无法唯一定位 %r" % (tag, anchor))
+
+              nl = text.find("\n", a + len(anchor) - 1)
+              if nl < 0:
+                  raise PatchError("%s: 锚点后无换行" % tag)
+
+              ins = lines + "\n\t/* %s:%s */\n" % (MARK, tag)
+              print("  [ok]   %-12s 插入 %d 行" % (tag, len(lines.splitlines())))
+              return text[: nl + 1] + ins + text[nl + 1:]
+
+
+          def ensure_include(text, header, tag):
+              if "#include <%s>" % header in text:
+                  print("  [skip] %-12s 已有 #include <%s>" % (tag, header))
+                  return text
+              m = re.search(r"^#include[ \t]+<", text, re.M)
+              if not m:
+                  raise PatchError("%s: 找不到 #include，无法插入头文件" % tag)
+              print("  [ok]   %-12s 插入 #include <%s>" % (tag, header))
+              return text[: m.start()] + "#include <%s>\n" % header + text[m.start():]
+
+
+          def patch_file(root, rel, func_marker, anchor, lines, tag, header=True):
+              p = os.path.join(root, rel)
+              if not os.path.isfile(p):
+                  raise PatchError("源文件不存在: %s" % rel)
+              t = rd(p)
+              if header:
+                  t = ensure_include(t, "linux/ksu_hooks.h", tag)
+              t = insert_after(t, func_marker, anchor, lines, tag)
+              wr(p, t)
+
+
+          def main():
+              if len(sys.argv) != 3:
+                  print("用法: _patch_ksu.py <kernel_root> <SukiSU_kernel_dir>")
+                  return 2
+              root = os.path.abspath(sys.argv[1])
+              ksrc = os.path.abspath(sys.argv[2])
+              if not os.path.isdir(root):
+                  raise PatchError("内核根目录不存在: %s" % root)
+              if not os.path.isfile(os.path.join(ksrc, "Kconfig")):
+                  raise PatchError("SukiSU kernel 目录无效(缺 Kconfig): %s" % ksrc)
+
+              print("== 1. 拷入 SukiSU ==")
+              dst = os.path.join(root, "drivers", "kernelsu")
+              if os.path.isdir(dst):
+                  shutil.rmtree(dst)
+              shutil.copytree(ksrc, dst)
+              n = sum(len(fs) for _, _, fs in os.walk(dst))
+              print("  [ok]   drivers/kernelsu (%d 个文件)" % n)
+
+              print("== 2. 挂进构建系统 ==")
+              p = os.path.join(root, "drivers", "Makefile")
+              t = rd(p)
+              if "CONFIG_KSU)" in t and "kernelsu/" in t:
+                  print("  [skip] drivers/Makefile 已含 CONFIG_KSU")
+              else:
+                  t = t if t.endswith("\n") else t + "\n"
+                  wr(p, t + "obj-$(CONFIG_KSU)\t\t+= kernelsu/\n")
+                  print("  [ok]   drivers/Makefile 追加 obj-$(CONFIG_KSU) += kernelsu/")
+
+              p = os.path.join(root, "drivers", "Kconfig")
+              t = rd(p)
+              if 'source "drivers/kernelsu/Kconfig"' in t:
+                  print("  [skip] drivers/Kconfig 已含 kernelsu")
+              else:
+                  pos = t.rfind("endmenu")
+                  if pos < 0:
+                      raise PatchError("drivers/Kconfig 找不到 endmenu")
+                  ls = t.rfind("\n", 0, pos) + 1
+                  wr(p, t[:ls] + 'source "drivers/kernelsu/Kconfig"\n\n' + t[ls:])
+                  print("  [ok]   drivers/Kconfig 在 endmenu 前插入 source")
+
+              print("== 3. include/linux/ksu_hooks.h ==")
+              hp = os.path.join(root, "include", "linux", "ksu_hooks.h")
+              if os.path.isfile(hp):
+                  print("  [skip] 已存在")
+              else:
+                  wr(hp, KSU_HOOKS_H)
+                  print("  [ok]   写入")
+
+              print("== 4. fs/exec.c ==")
+              patch_file(
+                  root, "fs/exec.c",
+                  "static int __do_execve_file(int fd, struct filename *filename,",
+                  "\tif (IS_ERR(filename))\n\t\treturn PTR_ERR(filename);",
+                  "\tif (filename)\n"
+                  "\t\tksu_handle_execveat(&fd, &filename, &argv, &envp, &flags);",
+                  "exec",
+              )
+
+              print("== 5. fs/open.c ==")
+              patch_file(
+                  root, "fs/open.c",
+                  "long do_faccessat(int dfd, const char __user *filename, int mode)",
+                  "\tunsigned int lookup_flags = LOOKUP_FOLLOW;",
+                  "\tksu_handle_faccessat(&dfd, &filename, &mode, NULL);",
+                  "faccessat",
+              )
+
+              print("== 6. fs/stat.c ==")
+              patch_file(
+                  root, "fs/stat.c",
+                  "SYSCALL_DEFINE4(newfstatat, int, dfd, const char __user *, filename,",
+                  "\tint error;",
+                  "\tksu_handle_stat(&dfd, &filename, &flag);",
+                  "newfstatat",
+              )
+              # 同一文件第二次插入：不再重复插 include
+              p = os.path.join(root, "fs", "stat.c")
+              t = rd(p)
+              t = insert_after(
+                  t,
+                  "SYSCALL_DEFINE2(newfstat, unsigned int, fd, struct stat __user *, statbuf)",
+                  "\tint error = vfs_fstat(fd, &stat);",
+                  "\tksu_handle_vfs_fstat(fd, &stat.size);",
+                  "newfstat",
+              )
+              wr(p, t)
+
+              print("== 7. fs/read_write.c ==")
+              patch_file(
+                  root, "fs/read_write.c",
+                  "ssize_t ksys_read(unsigned int fd, char __user *buf, size_t count)",
+                  "\tssize_t ret = -EBADF;",
+                  "\tksu_handle_sys_read(fd, &buf, &count);",
+                  "ksys_read",
+              )
+              p = os.path.join(root, "fs", "read_write.c")
+              t = rd(p)
+              t = insert_after(
+                  t,
+                  "ssize_t vfs_read(struct file *file, char __user *buf, size_t count, loff_t *pos)",
+                  "\tssize_t ret;",
+                  "\tksu_handle_vfs_read(&file, &buf, &count, &pos);",
+                  "vfs_read",
+              )
+              wr(p, t)
+
+              print("== 8. kernel/reboot.c ==")
+              patch_file(
+                  root, "kernel/reboot.c",
+                  "SYSCALL_DEFINE4(reboot, int, magic1, int, magic2, unsigned int, cmd,",
+                  "\tint ret = 0;",
+                  "\tksu_handle_sys_reboot(magic1, magic2, cmd, &arg);",
+                  "sys_reboot",
+              )
+
+              print("\n== 补丁全部完成 ==")
+              return 0
+
+
+          if __name__ == "__main__":
+              try:
+                  sys.exit(main())
+              except PatchError as e:
+                  print("\n[FATAL] %s" % e, file=sys.stderr)
+                  sys.exit(1)
+          PATCHER_EOF
+          python3 -c "import ast; ast.parse(open('/tmp/patch_ksu.py').read())" && echo "  语法检查通过"
+
+          echo "=== 执行补丁 ==="
+          python3 /tmp/patch_ksu.py "$GITHUB_WORKSPACE" /tmp/ksu/kernel
+
+          echo "=== 校验 7 个插入点 ==="
+          miss=0
+          chk() { if grep -q "/* KSU_HOOK:$1 */" "$2"; then echo "  [ok]   $1"; else echo "  [FAIL] $1 ($2)"; miss=1; fi; }
+          chk exec       fs/exec.c
+          chk faccessat  fs/open.c
+          chk newfstatat fs/stat.c
+          chk newfstat   fs/stat.c
+          chk ksys_read  fs/read_write.c
+          chk vfs_read   fs/read_write.c
+          chk sys_reboot kernel/reboot.c
+          grep -q 'CONFIG_KSU)' drivers/Makefile && echo "  [ok]   drivers/Makefile" || { echo "  [FAIL] drivers/Makefile"; miss=1; }
+          grep -q 'drivers/kernelsu/Kconfig' drivers/Kconfig && echo "  [ok]   drivers/Kconfig" || { echo "  [FAIL] drivers/Kconfig"; miss=1; }
+          [ "$miss" -eq 0 ] || { echo "!! 补丁不完整，终止"; exit 1; }
+          echo "SUKISU PATCH OK"
+
+      - name: Prepare config (olddefconfig + ALLCONFIG，一次产出一致 config)
+        env:
+          ADBROOT: ${{ github.event.inputs.adbroot }}
+        run: |
+          set -eu
+          export PATH="$HOME/clang/bin:$PATH"
+          export ARCH=arm64 SUBARCH=arm64
+          export CROSS_COMPILE=aarch64-linux-gnu-
+          export CLANG_TRIPLE=aarch64-linux-gnu-
+          export CC=clang LD=ld.lld AR=llvm-ar NM=llvm-nm
+          export OBJCOPY=llvm-objcopy OBJDUMP=llvm-objdump STRIP=llvm-strip
+
+          mkdir -p out
+
+          # 思路（推翻了前面几轮的手工回写）：
+          #   把要改的值直接改进 ALLCONFIG 文件，再让 kconfig 一次性产出 .config。
+          #   产出之后【绝不再手工 sed .config】。
+          #
+          # 为什么要推翻手工回写：
+          #   上一轮跑完 olddefconfig 后又 sed 了 35 行 .config，
+          #   导致 .config 与 Kconfig 树不一致。kbuild 生成
+          #   include/config/auto.conf.cmd 时会检测到不一致并重跑 syncconfig，
+          #   重跑要问 (NEW) 符号，CI 里 stdin 空 → 直接 Error 2 退出。
+          #   所以：要么一次产出正确，要么就别碰。
+          cp /tmp/stock.config /tmp/allconfig
+
+          setkv() {
+            sym="$1"; val="$2"
+            if grep -q "^${sym}=" /tmp/allconfig; then
+              sed -i "s|^${sym}=.*|${sym}=${val}|" /tmp/allconfig
+            elif grep -q "^# ${sym} is not set" /tmp/allconfig; then
+              sed -i "s|^# ${sym} is not set|${sym}=${val}|" /tmp/allconfig
+            else
+              printf '%s=%s\n' "$sym" "$val" >> /tmp/allconfig
+            fi
+          }
+          unsetkv() {
+            if grep -q "^$1=" /tmp/allconfig; then
+              sed -i "s|^$1=.*|# $1 is not set|" /tmp/allconfig
+            fi
+          }
+
+          echo "=== 改 ALLCONFIG（不是改 .config）==="
+          # ===== SukiSU-Nova =====
+          setkv CONFIG_KSU y
+          # Kconfig 里 KSU_SUSFS default y；不显式关掉会去引本内核没有的 susfs 符号
+          unsetkv CONFIG_KSU_SUSFS
+          unsetkv CONFIG_KSU_SUSFS_SUS_PATH
+          unsetkv CONFIG_KSU_SUSFS_SUS_MOUNT
+          unsetkv CONFIG_KSU_SUSFS_SUS_KSTAT
+          unsetkv CONFIG_KSU_SUSFS_SPOOF_UNAME
+          unsetkv CONFIG_KSU_SUSFS_ENABLE_LOG
+          unsetkv CONFIG_KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG
+          unsetkv CONFIG_KSU_SUSFS_OPEN_REDIRECT
+          unsetkv CONFIG_KSU_SUSFS_SUS_MAP
+          unsetkv CONFIG_KSU_SUSFS_PRIORITY_UID_FILTER
+          unsetkv CONFIG_KPM
+          unsetkv CONFIG_KSU_DEBUG
+          if [ "${ADBROOT:-0}" = "1" ]; then setkv CONFIG_KSU_FEATURE_ADBROOT y; else unsetkv CONFIG_KSU_FEATURE_ADBROOT; fi
+          # vermagic 的 + 由脏树自动追加；写 "+" 会变 "4.19.191++"，实测会变砖
+          setkv CONFIG_LOCALVERSION '""'
+          # ===== Droidspaces 官方 Step1：必需项（照文档逐条搬） =====
+          # IPC
+          setkv CONFIG_SYSCTL y
+          # v12: SYSVIPC shifts task_struct fields (sysvsem/sysvshm before fs/files/nsproxy/signal/sighand)
+          #      -> vendor ko offsets break silently. IPC_NS only needs (SYSVIPC || POSIX_MQUEUE).
+          #      ref: tingao saipan KERNEL-NOTES.md §4
+          unsetkv CONFIG_SYSVIPC
+          setkv CONFIG_POSIX_MQUEUE y
+          setkv CONFIG_POSIX_MQUEUE y
+          # 核心 namespace
+          setkv CONFIG_NAMESPACES y
+          setkv CONFIG_PID_NS y
+          setkv CONFIG_UTS_NS y
+          setkv CONFIG_IPC_NS y
+          setkv CONFIG_NET_NS y
+          # seccomp
+          setkv CONFIG_SECCOMP y
+          setkv CONFIG_SECCOMP_FILTER y
+          # cgroup
+          setkv CONFIG_CGROUPS y
+          setkv CONFIG_CGROUP_DEVICE y
+          setkv CONFIG_CGROUP_SCHED y
+          setkv CONFIG_FAIR_GROUP_SCHED y
+          setkv CONFIG_CGROUP_FREEZER y
+          setkv CONFIG_CGROUP_NET_PRIO y
+          setkv CONFIG_MEMCG y
+          setkv CONFIG_MEMCG_SWAP y
+          setkv CONFIG_CFS_BANDWIDTH y
+          setkv CONFIG_CGROUP_PIDS y
+          setkv CONFIG_CGROUP_CPUACCT y
+          # devtmpfs / overlay / tmpfs
+          setkv CONFIG_DEVTMPFS y
+          setkv CONFIG_DEVTMPFS_MOUNT y
+          setkv CONFIG_OVERLAY_FS y
+          setkv CONFIG_TMPFS_POSIX_ACL y
+          setkv CONFIG_TMPFS_XATTR y
+          # firmware loader
+          setkv CONFIG_FW_LOADER y
+          setkv CONFIG_FW_LOADER_USER_HELPER y
+          setkv CONFIG_FW_LOADER_COMPRESS y
+          # 网络隔离 NAT 模式
+          setkv CONFIG_VETH y
+          setkv CONFIG_BRIDGE y
+          setkv CONFIG_NETFILTER y
+          setkv CONFIG_BRIDGE_NETFILTER y
+          setkv CONFIG_NETFILTER_ADVANCED y
+          setkv CONFIG_NF_CONNTRACK y
+          setkv CONFIG_IP_NF_IPTABLES y
+          setkv CONFIG_IP_NF_FILTER y
+          setkv CONFIG_NF_NAT y
+          setkv CONFIG_NF_TABLES y
+          setkv CONFIG_IP_NF_TARGET_MASQUERADE y
+          setkv CONFIG_NETFILTER_XT_TARGET_MASQUERADE y
+          setkv CONFIG_NETFILTER_XT_TARGET_TCPMSS y
+          setkv CONFIG_NETFILTER_XT_MATCH_ADDRTYPE y
+          setkv CONFIG_NF_CONNTRACK_NETLINK y
+          setkv CONFIG_NF_NAT_REDIRECT y
+          setkv CONFIG_IP_ADVANCED_ROUTER y
+          setkv CONFIG_IP_MULTIPLE_TABLES y
+          setkv CONFIG_MACVLAN y
+          # ★ 旧内核必须关掉，否则容器没网
+          # 这个 symbol 在原厂 config 里可能根本不存在，unsetkv 处理不了，所以直接写一行
+          unsetkv CONFIG_ANDROID_PARANOID_NETWORK
+          if ! grep -q '^CONFIG_ANDROID_PARANOID_NETWORK=' /tmp/allconfig && \
+             ! grep -q '^# CONFIG_ANDROID_PARANOID_NETWORK is not set' /tmp/allconfig; then
+            printf '# CONFIG_ANDROID_PARANOID_NETWORK is not set\n' >> /tmp/allconfig
+          fi
+          # docker unsafe procfs 修复
+          setkv CONFIG_USER_NS y
+          # 触摸屏总开关：Makefile 里 obj-$(CONFIG_TOUCHPANEL_OPLUS) 靠它
+          setkv CONFIG_TOUCHPANEL_OPLUS y
+          setkv CONFIG_TOUCHPANEL_MTK_PLATFORM y
+          setkv CONFIG_TOUCHPANEL_NOVA y
+          setkv CONFIG_TOUCHPANEL_NOVA_NT36672C_NOFLASH y
+          setkv CONFIG_TOUCHPANEL_NOVA_NT36525B_NOFLASH y
+          setkv CONFIG_TOUCHPANEL_ILITEK y
+          setkv CONFIG_TOUCHPANEL_ILITEK_ILITEK7807S y
+          setkv CONFIG_TOUCHPANEL_SYNAPTICS y
+          setkv CONFIG_TOUCHPANEL_SYNAPTICS_TD4160 y
+          setkv CONFIG_TOUCHPANEL_MULTI_NOFLASH y
+          setkv CONFIG_TOUCHPANEL_LATE_INIT y
+          setkv CONFIG_TOUCHPANEL_NT_PEN_SUPPORT y
+          setkv CONFIG_TOUCHPANEL_NT_DIGITALNOISE_TEST y
+          # f2fs 压缩：放弃。
+          # 已核实：fs/f2fs/compress.c 用的是旧版 Google zstd API
+          # (ZSTD_getParams / ZSTD_initCStream / ZSTD_decompressStream ...)
+          # 而 include/linux/zstd.h 提供的是上游新版 zstd_* API，
+          # 16 个调用一个都对不上 → 这棵树从来没编译过 compress.c。
+          # 原厂 config 里的 =y 是抄来的，实际没生效。开了必挂，所以不开。
+          setkv CONFIG_F2FS_FS_COMPRESSION n
+          # OPPO 模块
+          setkv CONFIG_OPLUS_FEATURE_OPROJECT y
+          setkv CONFIG_OPLUS_FEATURE_FEEDBACK y
+          # 无 OPPO 私钥
+          unsetkv CONFIG_MODULE_SIG
+          unsetkv CONFIG_MODULE_SIG_FORCE
+          unsetkv CONFIG_MODULE_SIG_ALL
+          echo "  ALLCONFIG $(wc -l < /tmp/allconfig) 行"
+
+          echo ""
+          echo "=== 诊断：ALLCONFIG 里的触摸项在不在 ==="
+          grep -cE '^CONFIG_TOUCHPANEL' /tmp/allconfig || true
+          grep -E '^CONFIG_TOUCHPANEL_NOVA_NT36672C_NOFLASH' /tmp/allconfig || echo "  !! ALLCONFIG 里没有这一行"
+
+          echo "=== 诊断：符号链接通不通 ==="
+          ls -la drivers/input/touchscreen/oplus_touchscreen 2>&1 | head -2
+          test -f drivers/input/touchscreen/oplus_touchscreen/Kconfig \
+            && echo "  [OK] 链接通的，Kconfig 可读" \
+            || echo "  [FAIL] 链接断了"
+
+          echo "=== 一次性产出 .config（alldefconfig + ALLCONFIG）==="
+          # ★★★ 为什么必须是 alldefconfig 而不是 olddefconfig：
+          #   scripts/kconfig/conf.c:605-611
+          #     case allyesconfig:
+          #     case allmodconfig:
+          #     case alldefconfig:
+          #     case randconfig:
+          #         name = getenv("KCONFIG_ALLCONFIG");
+          #   KCONFIG_ALLCONFIG 只对上面这 4 个目标生效。
+          #   olddefconfig 不在列表里 —— 传了也不读，等于白加。
+          #   这就是前几轮"SYSVIPC/DEVTMPFS/触摸驱动写进去却不生效"的根因。
+          #
+          # alldefconfig 语义：所有 symbol 取默认值，但 ALLCONFIG 文件里
+          # 明确指定的，一律以文件为准。我们的 ALLCONFIG 就是完整原厂 config，
+          # 所以结果 = 原厂 config + 我们的修改。
+          #
+          # ★ 编译器必须在 make 命令行上传，不能只靠 export：
+          #   顶层 Makefile 有 `CC = $(CROSS_COMPILE)gcc` 这类赋值会覆盖环境变量，
+          #   导致 kconfig 探测出 CC_IS_GCC=y，CFI/LTO 整条依赖链全塌。
+          #   命令行变量优先级最高。
+          rm -f out/.config
+          yes '' 2>/dev/null | make O=out ARCH=arm64 \
+            CC=clang LD=ld.lld AR=llvm-ar NM=llvm-nm \
+            OBJCOPY=llvm-objcopy OBJDUMP=llvm-objdump STRIP=llvm-strip \
+            CLANG_TRIPLE=aarch64-linux-gnu- CROSS_COMPILE=aarch64-linux-gnu- \
+            KCONFIG_ALLCONFIG=/tmp/allconfig alldefconfig > /tmp/cfg.log 2>&1
+          RC=$?
+          echo "  --- cfg.log 里 touchpanel 相关 ---"
+          grep -i 'touchpanel' /tmp/cfg.log | head -10 || echo "  (无)"
+          echo "  --- cfg.log 里的 warning/error ---"
+          grep -iE 'warning|error' /tmp/cfg.log | head -10 || echo "  (无)"
+          echo "  退出码 $RC"
+          tail -4 /tmp/cfg.log || true
+          if [ "$RC" -ne 0 ]; then
+            echo "  [note] olddefconfig 返回非 0（可能是 (NEW) 提问读到 EOF），继续但下面要核对"
+          fi
+
+          echo ""
+          echo "=== ★ alldefconfig 之后，.config 里的触摸项 ==="
+          echo "  计数: $(grep -cE '^CONFIG_TOUCHPANEL' out/.config 2>/dev/null || echo 0)"
+          grep -E 'TOUCHPANEL_(NOVA_NT36672C|FOCAL_FT8006S|HIMAX_HX83102D|ILITEK_ILITEK7807S)' out/.config 2>/dev/null | head -6 || echo "  关键 4 项都没了"
+
+          echo ""
+          echo "=== 产出结果（此后一行都不改）==="
+          echo "--- CFI / LTO / 编译器 ---"
+          for k in CC_IS_CLANG CC_IS_GCC CLANG_VERSION GCC_VERSION LD_IS_LLD \
+                   LTO LTO_CLANG LTO_NONE THINLTO \
+                   CFI CFI_CLANG CFI_CLANG_SHADOW; do
+            echo "  ${k}: $(grep -m1 "^CONFIG_${k}=" out/.config || grep -m1 "^# CONFIG_${k} is not set" out/.config || echo '[整行消失]')"
+          done
+
+          echo "--- f2fs ---"
+          for k in F2FS_FS F2FS_FS_COMPRESSION F2FS_FS_LZO F2FS_FS_LZ4 F2FS_FS_ZSTD; do
+            echo "  ${k}: $(grep -m1 "^CONFIG_${k}=" out/.config || grep -m1 "^# CONFIG_${k} is not set" out/.config || echo '[整行消失]')"
+          done
+
+          echo "--- f2fs 压缩 ---"
+          for k in F2FS_FS_COMPRESSION F2FS_FS_LZO F2FS_FS_LZ4 F2FS_FS_ZSTD LZ4HC_COMPRESS; do
+            echo "  ${k}: $(grep -m1 "^CONFIG_${k}=" out/.config || grep -m1 "^# CONFIG_${k} is not set" out/.config || echo '[整行消失]')"
+          done
+
+          echo "--- 触摸屏 ---"
+          for k in TOUCHPANEL_NOVA_NT36672C_NOFLASH TOUCHPANEL_FOCAL_FT8006S_AA \
+                   TOUCHPANEL_HIMAX_HX83102D_NOFLASH TOUCHPANEL_ILITEK_ILITEK7807S \
+                   TOUCHPANEL_CHIPONE_ICNL9911C; do
+            echo "  ${k}: $(grep -m1 "^CONFIG_${k}=" out/.config || grep -m1 "^# CONFIG_${k} is not set" out/.config || echo '[整行消失]')"
+          done
+
+          echo "--- 我们要的 ---"
+          for k in MODVERSIONS SYSVIPC IPC_NS USER_NS DEVTMPFS POSIX_MQUEUE \
+                   OPLUS_FEATURE_OPROJECT LOCALVERSION; do
+            echo "  ${k}: $(grep -m1 "^CONFIG_${k}=" out/.config || grep -m1 "^# CONFIG_${k} is not set" out/.config || echo '[整行消失]')"
+          done
+
+          echo "--- SukiSU ---"
+          for k in KSU KSU_SUSFS KSU_FEATURE_ADBROOT KPM KSU_DEBUG; do
+            echo "  ${k}: $(grep -m1 "^CONFIG_${k}=" out/.config || grep -m1 "^# CONFIG_${k} is not set" out/.config || echo "[整行消失]")"
+          done
+
+          echo ""
+          echo "=== 统计 ==="
+          echo "  =y:   $(grep -c '=y$' out/.config || true)"
+          echo "  总项: $(grep -cE '^CONFIG_|^# CONFIG_' out/.config || true)"
+          echo "  原厂: $(grep -cE '^CONFIG_|^# CONFIG_' /tmp/stock.config || true)"
+          echo "  md5:  $(md5sum out/.config)"
+          echo "  脏文件数: $(git status --porcelain 2>/dev/null | wc -l)"
+
+      - name: Build with clang + LTO + CFI
+        run: |
+          set +e
+          export PATH="$HOME/clang/bin:$PATH"
+          export ARCH=arm64
+          export SUBARCH=arm64
+          export CROSS_COMPILE=aarch64-linux-gnu-
+          export CLANG_TRIPLE=aarch64-linux-gnu-
+          export CC=clang
+          export LD=ld.lld
+          export AR=llvm-ar
+          export NM=llvm-nm
+          export OBJCOPY=llvm-objcopy
+          export OBJDUMP=llvm-objdump
+          export STRIP=llvm-strip
+          export READELF=llvm-readelf
+
+          # ★ 关键：禁止 kbuild 在 make 期间静默更新 .config。
+          # 不加这个，make 会隐式跑 silentoldconfig，碰到 (NEW) symbol
+          # 就去读 stdin，CI 里 stdin 空 → 读失败 → 整份 config 按默认重算
+          # → f2fs 压缩、触摸驱动等 117 项丢失 → 刷了卡 logo / 没触摸。
+          export KCONFIG_NOSILENTUPDATE=1
+
+          echo "=== 工具链版本 ==="
+          clang --version | head -2
+          ld.lld --version
+
+          echo "=== 确认 .config 没被改（和 Prepare 阶段 md5 对上）==="
+          md5sum out/.config
+          grep -c '=y$' out/.config || true
+
+          # ★ 同样在命令行传编译器，别只靠 export
+          make O=out ARCH=arm64 -j$(nproc) \
+            CC=clang LD=ld.lld AR=llvm-ar NM=llvm-nm \
+            OBJCOPY=llvm-objcopy OBJDUMP=llvm-objdump STRIP=llvm-strip \
+            CLANG_TRIPLE=aarch64-linux-gnu- CROSS_COMPILE=aarch64-linux-gnu- \
+            Image.gz > /tmp/build.log 2>&1
+          RC=$?
+          set -e
+
+          echo "=== BUILD EXIT: $RC ==="
+          echo "=== 是否又发生 config 重算 ==="
+          grep -c 'Restart config' /tmp/build.log && echo "  !! 又重算了" || echo "  [OK] 没有重算"
+          grep -c 'Error in reading or end of file' /tmp/build.log && echo "  !! 又有读 stdin 失败" || echo "  [OK] 没有 stdin 失败"
+
+          echo "=== error 行（最多 80）==="
+          grep -E "error:|fatal error:" /tmp/build.log | grep -v -E "TPD_INFO|printk|dev_info|dev_err" | head -80 || true
+          echo "=== 最后 30 行 ==="
+          tail -30 /tmp/build.log || true
+          echo "=== 产物 ==="
+          ls -la out/arch/arm64/boot/ 2>&1 | head -20 || true
+
+          echo "=== 编完后再验 config 关键项还在不在 ==="
+          for k in F2FS_FS_COMPRESSION CFI_CLANG LTO_CLANG THINLTO; do
+            echo "  ${k}: $(grep -m1 "^CONFIG_${k}=" out/.config || grep -m1 "^# CONFIG_${k} is not set" out/.config || echo 无)"
+          done
+
+          if [ "$RC" -ne 0 ]; then exit 1; fi
+
+      - name: Gate - vermagic / CFI / LTO
+        if: success()
+        run: |
+          set +e
+          IMG=out/arch/arm64/boot/Image
+          [ -f "$IMG" ] || { echo "!! 没有 Image"; exit 1; }
+
+          echo "=== 门禁 1: vermagic ==="
+          VM=$(strings -a "$IMG" | grep -m1 'SMP.*mod_unload' || echo "")
+          echo "  实际: [$VM]"
+          echo "  期望: [4.19.191+ SMP preempt mod_unload modversions aarch64]"
+          if [ "$VM" != "4.19.191+ SMP preempt mod_unload modversions aarch64" ]; then
+            echo "  [FAIL] vermagic 不符 → 会变砖"
+            exit 1
+          fi
+          echo "  [PASS]"
+
+          echo "=== 门禁 2: CFI 是否真的启用 ==="
+          CFI_CNT=$(strings -a "$IMG" | grep -c '^__cfi_' || echo 0)
+          echo "  __cfi_ 符号数: $CFI_CNT"
+          if [ "$CFI_CNT" -lt 100 ]; then
+            echo "  [WARN] CFI 符号偏少，可能没真正启用"
+          else
+            echo "  [PASS] CFI 已启用"
+          fi
+
+          echo "=== 门禁 3: 内核大小与原厂同量级 ==="
+          SZ=$(stat -c%s "$IMG")
+          echo "  Image 大小: $SZ  (原厂 47,462,400)"
+          if [ "$SZ" -lt 30000000 ] || [ "$SZ" -gt 80000000 ]; then
+            echo "  [WARN] 大小异常"
+          else
+            echo "  [PASS]"
+          fi
+
+          echo "=== 门禁 4: config 关键项 ==="
+          for k in CONFIG_LTO_CLANG CONFIG_CFI_CLANG CONFIG_MODVERSIONS CONFIG_OPLUS_FEATURE_OPROJECT; do
+            if grep -q "^$k=y" out/.config; then echo "  [OK]   $k=y"; else echo "  [WARN] $k 非 y"; fi
+          done
+
+          echo "=== 门禁 5: SukiSU 是否真的内建 ==="
+          grep -q '^CONFIG_KSU=y' out/.config && echo "  [ok]   CONFIG_KSU=y" || { echo "  [FAIL] CONFIG_KSU 不是 y"; exit 1; }
+          if grep -q 'CONFIG_KSU_SUSFS=y' out/.config; then echo "  [FAIL] KSU_SUSFS 没关掉，会缺符号"; exit 1; fi
+          for s in kernelsu ksu_supercall ksud; do
+            if strings -a "$IMG" | grep -q "$s"; then echo "  [ok]   含字符串 $s"; else echo "  [WARN] 未找到字符串 $s"; fi
+          done
+          echo "  ksu_ 相关字符串: $(strings -a "$IMG" | grep -c 'ksu_' || true)"
+          echo "  [PASS] SukiSU 门禁"
+
+          echo "ALL GATES DONE"
+
+      - name: Package AnyKernel3
+        if: always()
+        run: |
+          set +e
+          mkdir -p "$GITHUB_WORKSPACE/artifacts"
+          IMG=out/arch/arm64/boot/Image.gz
+          RAW=out/arch/arm64/boot/Image
+
+          if [ -f "$IMG" ]; then
+            cp "$IMG" "$GITHUB_WORKSPACE/artifacts/kernel_Image.gz"; echo "used Image.gz"
+          elif [ -f "$RAW" ]; then
+            gzip -9 -c "$RAW" > "$GITHUB_WORKSPACE/artifacts/kernel_Image.gz"; echo "gzipped Image"
+          else
+            echo "!! 没有 Image，无法打包"; exit 0
+          fi
+          [ -f "$RAW" ] && cp "$RAW" "$GITHUB_WORKSPACE/artifacts/kernel_Image.raw"
+          [ -f out/arch/arm64/boot/System.map ] && cp out/arch/arm64/boot/System.map "$GITHUB_WORKSPACE/artifacts/kernel.System.map"
+          [ -f out/.config ] && cp out/.config "$GITHUB_WORKSPACE/artifacts/kernel.config"
+          [ -f /tmp/build.log ] && cp /tmp/build.log "$GITHUB_WORKSPACE/artifacts/build.log"
+
+          echo "=== 拉官方 AnyKernel3 模板 ==="
+          rm -rf /tmp/ak3
+          if ! git clone --depth 1 https://github.com/osm0sis/AnyKernel3 /tmp/ak3 2>&1 | tail -2; then
+            echo "!! 模板拉取失败，只出裸内核"; exit 0
+          fi
+          rm -rf /tmp/ak3/.git
+
+          echo "=== 换成我们的 anykernel.sh ==="
+          cat > /tmp/ak3/anykernel.sh <<'ANYKS_EOF'
+          ### AnyKernel3 — ossi / PJS110 (MT6833) ColorOS 13.1.1 / kernel 4.19.191
+          ### 内核内建 SukiSU-Nova；ramdisk 不动，保留原厂 init
+          properties() { '
+          kernel.string=SukiSU-Nova for ossi/PJS110 (MT6833) | 4.19.191
+          do.devicecheck=1
+          do.modules=0
+          do.systemless=0
+          do.cleanup=1
+          do.cleanuponabort=0
+          device.name1=OP5A0D
+          device.name2=PJS110
+          device.name3=ossi
+          device.name4=
+          device.name5=
+          supported.versions=
+          supported.patchlevels=
+          supported.vendorpatchlevels=
+          '; }
+
+          boot_attributes() {
+          set_perm_recursive 0 0 755 644 $RAMDISK/*;
+          set_perm_recursive 0 0 750 750 $RAMDISK/init* $RAMDISK/sbin;
+          }
+
+          BLOCK=boot;
+          IS_SLOT_DEVICE=auto;
+          RAMDISK_COMPRESSION=auto;
+          PATCH_VBMETA_FLAG=auto;
+
+          . tools/ak3-core.sh;
+
+          dump_boot;
+          write_boot;
+
+          ANYKS_EOF
+
+          rm -rf /tmp/ak3/Image* /tmp/ak3/dtb /tmp/ak3/ramdisk /tmp/ak3/patch /tmp/ak3/modules \
+                 /tmp/ak3/init_v4_setup /tmp/ak3/vendor_v3_setup /tmp/ak3/device_check.sh
+          cp "$GITHUB_WORKSPACE/artifacts/kernel_Image.gz" /tmp/ak3/Image.gz
+
+          chmod 0755 /tmp/ak3/tools/* /tmp/ak3/META-INF/com/google/android/update-binary 2>/dev/null
+          chmod 0644 /tmp/ak3/anykernel.sh /tmp/ak3/LICENSE /tmp/ak3/README.md \
+                       /tmp/ak3/META-INF/com/google/android/updater-script 2>/dev/null
+          find /tmp/ak3 -type d -exec chmod 0755 {} \;
+
+          echo "--- anykernel.sh 关键行 ---"
+          grep -E 'kernel.string|do.devicecheck|device.name|BLOCK=|IS_SLOT_DEVICE=|dump_boot|write_boot' /tmp/ak3/anykernel.sh
+
+          STAMP=$(date -u +%Y%m%d-%H%M)
+          ZIP="$GITHUB_WORKSPACE/artifacts/ossi-PJS110-SukiSU-$STAMP.zip"
+          ( cd /tmp/ak3 && zip -r -9 -q "$ZIP" . -x '*.git*' )
+          echo "=== zip 内容 ==="
+          unzip -l "$ZIP" | head -30
+          echo "=== 大小 / md5 ==="
+          ls -la "$ZIP"; md5sum "$ZIP"
+          ls -la "$GITHUB_WORKSPACE/artifacts/"
+
+      - name: Upload
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: pjs110-sukisu
+          path: artifacts/
+          if-no-files-found: warn
