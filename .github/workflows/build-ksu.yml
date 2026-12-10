@@ -675,6 +675,27 @@ jobs:
             echo "  [ok]   已写 include/linux/static_call.h"
           fi
 
+          echo "=== 收窄 KSU_CAN_USE_KPM 到 5.10+ ==="
+          # kernel_compat.h 的注释自己写「only supported on 5.10+」，代码却写成 >=4.4，
+          # 上游的 bug。4.19 的 access_ok 是三参数老签名，kpm.c:182 按 5.0+ 的两参数写，
+          # 必然编不过。CONFIG_KPM 已经关了，这里只要让 KSU_CAN_USE_KPM 不再成立。
+          python3 - <<'PYCO'
+          import io
+          p = "/tmp/ksu/kernel/kernel_compat.h"
+          s = io.open(p).read()
+          old = "#if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 4, 0)
+          #define KSU_CAN_USE_KPM"
+          new = "#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 10, 0)
+          #define KSU_CAN_USE_KPM"
+          if old in s:
+              io.open(p, "w").write(s.replace(old, new, 1))
+              print("  [ok]   已改 kernel_compat.h (4.4 -> 5.10)")
+          elif new in s:
+              print("  [skip] 已是 5.10")
+          else:
+              raise SystemExit("!! 没找到 KSU_CAN_USE_KPM 定义")
+          PYCO
+
           echo "=== 执行补丁 ==="
           python3 /tmp/patch_ksu.py "$GITHUB_WORKSPACE" /tmp/ksu/kernel
 
