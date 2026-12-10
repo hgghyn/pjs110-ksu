@@ -683,14 +683,13 @@ jobs:
           import io
           p = "/tmp/ksu/kernel/kernel_compat.h"
           s = io.open(p).read()
-          old = "#if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 4, 0)
-          #define KSU_CAN_USE_KPM"
-          new = "#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 10, 0)
-          #define KSU_CAN_USE_KPM"
-          if old in s:
-              io.open(p, "w").write(s.replace(old, new, 1))
+          A = "#if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 4, 0)"
+          B = "#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 10, 0)"
+          TAG = chr(10) + "#define KSU_CAN_USE_KPM"
+          if A + TAG in s:
+              io.open(p, "w").write(s.replace(A + TAG, B + TAG, 1))
               print("  [ok]   已改 kernel_compat.h (4.4 -> 5.10)")
-          elif new in s:
+          elif B + TAG in s:
               print("  [skip] 已是 5.10")
           else:
               raise SystemExit("!! 没找到 KSU_CAN_USE_KPM 定义")
