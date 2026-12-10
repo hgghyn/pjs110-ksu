@@ -640,7 +640,7 @@ jobs:
 
           echo "=== 校验 7 个插入点 ==="
           miss=0
-          chk() { if grep -q "/* KSU_HOOK:$1 */" "$2"; then echo "  [ok]   $1"; else echo "  [FAIL] $1 ($2)"; miss=1; fi; }
+          chk() { if grep -qF "/* KSU_HOOK:$1 */" "$2"; then echo "  [ok]   $1"; else echo "  [FAIL] $1 ($2)"; miss=1; fi; }
           chk exec       fs/exec.c
           chk faccessat  fs/open.c
           chk newfstatat fs/stat.c
@@ -1034,7 +1034,7 @@ jobs:
           elif [ -f "$RAW" ]; then
             gzip -9 -c "$RAW" > "$GITHUB_WORKSPACE/artifacts/kernel_Image.gz"; echo "gzipped Image"
           else
-            echo "!! 没有 Image，无法打包"; exit 0
+            echo "!! 没有 Image，无法打包"; exit 1
           fi
           [ -f "$RAW" ] && cp "$RAW" "$GITHUB_WORKSPACE/artifacts/kernel_Image.raw"
           [ -f out/arch/arm64/boot/System.map ] && cp out/arch/arm64/boot/System.map "$GITHUB_WORKSPACE/artifacts/kernel.System.map"
@@ -1044,7 +1044,7 @@ jobs:
           echo "=== 拉官方 AnyKernel3 模板 ==="
           rm -rf /tmp/ak3
           if ! git clone --depth 1 https://github.com/osm0sis/AnyKernel3 /tmp/ak3 2>&1 | tail -2; then
-            echo "!! 模板拉取失败，只出裸内核"; exit 0
+            echo "!! 模板拉取失败，只出裸内核"; exit 1
           fi
           rm -rf /tmp/ak3/.git
 
@@ -1113,4 +1113,4 @@ jobs:
         with:
           name: pjs110-sukisu
           path: artifacts/
-          if-no-files-found: warn
+          if-no-files-found: error
