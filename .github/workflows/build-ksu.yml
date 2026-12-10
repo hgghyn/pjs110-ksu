@@ -9,6 +9,9 @@ on:
       adbroot:
         description: 'CONFIG_KSU_FEATURE_ADBROOT (1=开 0=关)'
         default: '0'
+      ksu_enable:
+        description: 'CONFIG_KSU 内建 (1=开 0=关，0 是对照实验)'
+        default: '1'
 
 jobs:
   build:
@@ -382,6 +385,7 @@ jobs:
           [ "$fail" -eq 0 ] && echo "ALL PATCHES OK" || { echo "!! 有必改项失败"; exit 1; }
 
       - name: Fetch SukiSU-Nova + patch kernel
+        if: ${{ inputs.ksu_enable == '1' }}
         run: |
           set -eu
           KSU_REF="${{ github.event.inputs.ksu_ref }}"
@@ -716,6 +720,7 @@ jobs:
       - name: Prepare config (olddefconfig + ALLCONFIG，一次产出一致 config)
         env:
           ADBROOT: ${{ github.event.inputs.adbroot }}
+          KSU_ENABLE: ${{ github.event.inputs.ksu_enable }}
         run: |
           set -eu
           export PATH="$HOME/clang/bin:$PATH"
@@ -763,7 +768,7 @@ jobs:
 
           echo "=== 改 ALLCONFIG（不是改 .config）==="
           # ===== SukiSU-Nova =====
-          setkv CONFIG_KSU y
+          if [ "${KSU_ENABLE:-1}" = "1" ]; then setkv CONFIG_KSU y; else unsetkv CONFIG_KSU; fi
           # Kconfig 里 KSU_SUSFS default y；不显式关掉会去引本内核没有的 susfs 符号
           unsetkv CONFIG_KSU_SUSFS
           unsetkv CONFIG_KSU_SUSFS_SUS_PATH
@@ -1038,6 +1043,8 @@ jobs:
 
       - name: Gate - vermagic / CFI / LTO
         if: success()
+        env:
+          KSU_ENABLE: ${{ github.event.inputs.ksu_enable }}
         run: |
           set +e
           IMG=out/arch/arm64/boot/Image
@@ -1077,6 +1084,12 @@ jobs:
           done
 
           echo "=== 门禁 5: SukiSU 是否真的内建 ==="
+          if [ "${KSU_ENABLE:-1}" != "1" ]; then
+            if grep -q '^CONFIG_KSU=y' out/.config; then echo "  [FAIL] 对照构建里 CONFIG_KSU 居然是 y"; exit 1; fi
+            echo "  [ok]   对照构建：CONFIG_KSU 未开"
+            echo "ALL GATES DONE"
+            exit 0
+          fi
           grep -q '^CONFIG_KSU=y' out/.config && echo "  [ok]   CONFIG_KSU=y" || { echo "  [FAIL] CONFIG_KSU 不是 y"; exit 1; }
           if grep -q 'CONFIG_KSU_SUSFS=y' out/.config; then echo "  [FAIL] KSU_SUSFS 没关掉，会缺符号"; exit 1; fi
           for s in kernelsu ksu_supercall ksud; do
