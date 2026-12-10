@@ -635,6 +635,24 @@ jobs:
           PATCHER_EOF
           python3 -c "import ast; ast.parse(open('/tmp/patch_ksu.py').read())" && echo "  语法检查通过"
 
+          echo "=== 补 4.19 缺失的 static_call.h ==="
+          # SukiSU-Nova 的 kernel_includes.h:76 无条件 include <linux/static_call.h>，
+          # 但 static_call 是 5.10 才引入的机制，4.19 没有这个头。
+          # 全树逐一 grep 过：没有任何一处实际使用 static_call / DEFINE_STATIC_CALL，
+          # 所以放一个最小占位就够，不必改 SukiSU 源码（便于以后跟上游更新）。
+          if [ -f include/linux/static_call.h ]; then
+            echo "  [skip] 已存在"
+          else
+            cat > include/linux/static_call.h <<'SC_EOF'
+          /* SPDX-License-Identifier: GPL-2.0 */
+          /* 4.19 无 static_call（5.10 引入）。最小占位头。 */
+          #ifndef _LINUX_STATIC_CALL_H
+          #define _LINUX_STATIC_CALL_H
+          #endif
+          SC_EOF
+            echo "  [ok]   已写 include/linux/static_call.h"
+          fi
+
           echo "=== 执行补丁 ==="
           python3 /tmp/patch_ksu.py "$GITHUB_WORKSPACE" /tmp/ksu/kernel
 
