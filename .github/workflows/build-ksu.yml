@@ -48,9 +48,31 @@ jobs:
           echo "=== 下载 AOSP clang r383902 (clang 11.0.1，与原厂一致) ==="
           mkdir -p "$HOME/clang"
           cd "$HOME/clang"
-          curl -sL -o clang.tar.gz \
-            "https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/android11-release/clang-r383902.tar.gz"
-          ls -la clang.tar.gz
+          # googlesource 的 +archive 端点偶发只回一个 1.4KB 的 HTML 错误页，
+          # -sL 会把它当成功存盘，一直等到 tar 才炸。改成 -f + 重试 + 体积校验。
+          URL1="https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/android11-release/clang-r383902.tar.gz"
+          URL2="https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/tags/android-11.0.0_r48/clang-r383902.tar.gz"
+          ok=0
+          for u in "$URL1" "$URL2"; do
+            for n in 1 2 3; do
+              echo "--- 尝试 $n: $u"
+              rm -f clang.tar.gz
+              if curl -fL --retry 3 --retry-delay 5 --retry-all-errors \
+                       --max-time 1800 -o clang.tar.gz "$u"; then
+                sz=$(stat -c%s clang.tar.gz 2>/dev/null || echo 0)
+                echo "    收到 $sz B"
+                if [ "$sz" -gt 100000000 ]; then ok=1; break; fi
+                echo "    体积过小，不是 tarball；头 200 字节："
+                head -c 200 clang.tar.gz | tr -d '\000' || true
+                echo ""
+              else
+                echo "    curl 失败"
+              fi
+              sleep 5
+            done
+            if [ "$ok" -eq 1 ]; then break; fi
+          done
+          [ "$ok" -eq 1 ] || { echo "!! clang 下载全部失败"; exit 1; }
           tar xzf clang.tar.gz -C "$HOME/clang"
           rm -f clang.tar.gz
           echo "=== 版本确认 ==="
