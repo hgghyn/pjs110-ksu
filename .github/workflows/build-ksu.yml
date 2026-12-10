@@ -730,8 +730,14 @@ jobs:
             fi
           }
           unsetkv() {
+            # 原版只处理「已存在 X=y」的情况；SukiSU 新增的符号（KSU_SUSFS 等）
+            # 在原厂 config 里根本没有，会漏掉，然后被 Kconfig 的 default y 打开。
             if grep -q "^$1=" /tmp/allconfig; then
               sed -i "s|^$1=.*|# $1 is not set|" /tmp/allconfig
+            elif grep -q "^# $1 is not set" /tmp/allconfig; then
+              :
+            else
+              printf '# %s is not set\n' "$1" >> /tmp/allconfig
             fi
           }
 
